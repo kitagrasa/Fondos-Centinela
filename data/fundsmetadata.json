@@ -7,6 +7,7 @@
       "gen_selector1": "#azv-rentabilidad-esp > div.elementor-element.elementor-element-535971b.e-con-full.e-flex.e-con.e-child > div.elementor-element.elementor-element-68b4a9a.e-con-full.e-flex.e-con.e-child > div.elementor-element.elementor-element-3f1ec24.elementor-widget__width-initial.elementor-widget.elementor-widget-icon-box > div > div > div > div > span",
       "gen_url1": "https://www.azvalor.com/fondos-de-inversion/blue-chips-fi/",
       "name": "Azvalor Blue Chips FI",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P00019O2I.F/history/"
     },
     "ES0112611001": {
@@ -16,6 +17,7 @@
       "gen_selector1": "#azv-rentabilidad-esp > div.elementor-element.elementor-element-535971b.e-con-full.e-flex.e-con.e-child > div.elementor-element.elementor-element-68b4a9a.e-con-full.e-flex.e-con.e-child > div.elementor-element.elementor-element-3f1ec24.elementor-widget__width-initial.elementor-widget.elementor-widget-icon-box > div > div > div > div > span",
       "gen_url1": "https://www.azvalor.com/fondos-de-inversion/azvalor-internacional/",
       "name": "Azvalor Internacional FI",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P00016YQ5.F/history/"
     },
     "ES0119207001": {
@@ -23,18 +25,21 @@
       "currency": "EUR",
       "fturl": "https://markets.ft.com/data/funds/tearsheet/historical?s=ES0119207001:EUR",
       "name": "Cobas Renta FI",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P00019W2S.F/history/"
     },
     "ES0140794001": {
       "currency": "EUR",
       "fturl": "https://markets.ft.com/data/funds/tearsheet/historical?s=ES0140794001:EUR",
       "name": "Gamma Global A FI",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P0001MABK.F/history/"
     },
     "ES0175224031": {
       "currency": "EUR",
       "fturl": "https://markets.ft.com/data/funds/tearsheet/historical?s=ES0175224031:EUR",
       "name": "Santander Small Caps España A FI",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P000017PK.F/history/"
     },
     "FR0010930644": {
@@ -53,6 +58,7 @@
       "currency": "EUR",
       "fturl": "https://markets.ft.com/data/funds/tearsheet/historical?s=IE00BJM0B969:EUR",
       "name": "Blue Whale Investment Funds ICAV - Blue Whale Growth Fund EUR R Class",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P0001IVQH.F/history/"
     },
     "LU0171306680": {
@@ -69,6 +75,7 @@
       "currency": "EUR",
       "fturl": "https://markets.ft.com/data/funds/tearsheet/historical?s=LU0625737910:EUR",
       "name": "Pictet-China Index P EUR",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/LU0625737910.LU/history/"
     },
     "LU1223083087": {
@@ -83,6 +90,7 @@
       "fturl": "https://markets.ft.com/data/funds/tearsheet/historical?s=LU1372006947:EUR",
       "fundsquareurl": "https://www.fundsquare.net/security/histo-prices?idInstr=240088",
       "name": "Cobas LUX SICAV - Cobas Selection Fund Class P Acc EUR",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P0001AF4X.F/history/"
     },
     "LU1598719752": {
@@ -112,6 +120,7 @@
       "fturl": "https://markets.ft.com/data/funds/tearsheet/historical?s=LU2262945038:EUR",
       "fundsquareurl": "https://www.fundsquare.net/security/price?idInstr=383694",
       "name": "Sissener SICAV - Sissener Corporate Bond Fund RF EUR",
+      "yahoo_full": true,
       "yahoourl": "https://es.finance.yahoo.com/quote/0P0001LK3H.F/history/"
     }
   }
