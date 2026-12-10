@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -82,23 +83,32 @@ def load_funds_csv(path_or_url: str | Path) -> List[FundConfig]:
 
     # 1. Obtener contenido remoto o local
     if path_str.startswith(("http://", "https://")):
-        try:
-            resp = requests.get(
-                path_str,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-                timeout=15,
-            )
-            resp.raise_for_status()
-            content = resp.text
-            log.info("CSV remoto descargado: %d caracteres", len(content))
-        except Exception as e:
-            log.error(
-                "Error descargando el CSV desde %s (%s). "
-                "La URL completa no se registra por seguridad.",
-                _redact_url(path_str),
-                type(e).__name__,
-            )
-            return []
+        for intento in range(1, 4):
+            try:
+                resp = requests.get(
+                    path_str,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                    timeout=15,
+                )
+                resp.raise_for_status()
+                content = resp.text
+                log.info("CSV remoto descargado: %d caracteres", len(content))
+                break
+            except Exception as e:
+                if intento == 3:
+                    log.error(
+                        "Error descargando el CSV desde %s (%s). "
+                        "La URL completa no se registra por seguridad.",
+                        _redact_url(path_str),
+                        type(e).__name__,
+                    )
+                    return []
+                log.warning(
+                    "Fallo al descargar el CSV (intento %d de 3, %s); se reintenta.",
+                    intento,
+                    type(e).__name__,
+                )
+                time.sleep(2 * intento)
     else:
         path = Path(path_or_url)
         if not path.exists():

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -29,16 +30,24 @@ DATA_DIR = ROOT / "data"
 PRICES_DIR = DATA_DIR / "prices"
 META_FILE = DATA_DIR / "fundsmetadata.json"
 
-# Salvaguarda anti-borrado masivo: si un run conserva menos de esta proporción de
-# los históricos existentes, se interpreta como carga parcial del CSV y se aborta
-# sin borrar nada (la variable ALLOW_MASS_DELETE=1 fuerza la limpieza).
-CLEANUP_MIN_KEEP_RATIO = 0.8
+# Validación de puntos: fuera de este rango no entra nada en el histórico.
+MAX_PRICE = 1_000_000.0
+MAX_FUTURE_DAYS = 1
+
+# Presupuesto por fondo (segundos): al agotarse se omiten las fuentes que queden,
+# para que una web lenta no arrastre toda la ejecución.
+DEFAULT_FUND_TIME_BUDGET = 60
+
+# Un fondo sin precios nuevos en más de estos días se considera averiado: la
+# ejecución termina con error (el workflow avisa) para que no falle en silencio.
+DEFAULT_STALE_DAYS = 7
+
+# Yahoo: la descarga profunda (`range=10y`) se recuerda en los metadatos, pero solo
+# si lo devuelto abarca al menos esta antigüedad. Si la respuesta llega recortada
+# (p. ej. solo 6 meses), no se marca y se reintenta en la siguiente pasada.
+YAHOO_FULL_MIN_DAYS = 365
 
 log = logging.getLogger("app")
-
-
-class CleanupAborted(RuntimeError):
-    """La limpieza se abortó porque el CSV parece haberse cargado a medias."""
 
 
 def load_metadata() -> Dict:
@@ -68,14 +77,14 @@ def save_metadata_if_changed(meta: Dict) -> bool:
     return True
 
 
-def cleanup_removed_funds(active_isins: List[str], meta: Dict, allow_mass_delete: bool = False) -> bool:
+def cleanup_removed_funds(active_isins: List[str], meta: Dict, allow_delete: bool = False) -> bool:
     """
-    Borra las tablas HTML y metadatos de ISINs que ya no están en el CSV.
+    Borra las tablas HTML y los metadatos de ISINs que ya no están en el CSV.
 
-    Salvaguarda: si sobrevive menos del CLEANUP_MIN_KEEP_RATIO de los históricos
-    existentes, se lanza CleanupAborted y no se borra nada, para no destruir datos
-    por una carga parcial de la hoja. `allow_mass_delete` (ALLOW_MASS_DELETE=1)
-    permite forzar una reducción real de la cartera.
+    Un borrado no tiene vuelta atrás y el archivo publicado lo consume Portfolio
+    Performance, así que solo se borra con `allow_delete` (ALLOW_MASS_DELETE=1).
+    Sin la variable se avisa de los fondos huérfanos y se deja todo como está:
+    los precios del resto de fondos se actualizan igual.
     """
     active_set = set(active_isins)
     PRICES_DIR.mkdir(parents=True, exist_ok=True)
@@ -85,44 +94,72 @@ def cleanup_removed_funds(active_isins: List[str], meta: Dict, allow_mass_delete
         for p in PRICES_DIR.iterdir()
         if p.is_file() and p.name.strip() and not p.name.startswith(".")
     )
-    removed_files = [isin for isin in existing if isin not in active_set]
+    funds_meta = meta.get("funds", {})
+    huerfanos = sorted(
+        (set(existing) - active_set) | (set(funds_meta) - active_set)
+    )
 
-    if removed_files and not allow_mass_delete:
-        kept_ratio = (len(existing) - len(removed_files)) / len(existing)
-        if kept_ratio < CLEANUP_MIN_KEEP_RATIO:
-            raise CleanupAborted(
-                "Solo sobrevivirían %d de %d históricos (%.0f %%) y el umbral de "
-                "seguridad es %.0f %%. Posible carga parcial del CSV: no se borra nada. "
-                "Si la reducción es intencionada, define ALLOW_MASS_DELETE=1."
-                % (len(existing) - len(removed_files), len(existing),
-                   kept_ratio * 100, CLEANUP_MIN_KEEP_RATIO * 100)
-            )
+    if not huerfanos:
+        return False
+
+    if not allow_delete:
+        log.warning(
+            "%d fondos de data/ ya no están en el CSV (%s) y no se borra nada. "
+            "Si la reducción es intencionada, define ALLOW_MASS_DELETE=1.",
+            len(huerfanos),
+            ", ".join(huerfanos[:10]) + ("…" if len(huerfanos) > 10 else ""),
+        )
+        return False
 
     changed = False
-    for isin in removed_files:
-        log.info("Eliminando histórico de fondo eliminado: %s", isin)
-        try:
-            (PRICES_DIR / isin).unlink()
-            changed = True
-        except Exception as e:
-            log.error("No se pudo borrar el histórico de %s: %s", isin, e)
-
-    funds_meta = meta.get("funds", {})
-    for isin in list(funds_meta.keys()):
-        if isin not in active_set:
+    for isin in huerfanos:
+        ruta = PRICES_DIR / isin
+        if ruta.is_file():
+            log.info("Eliminando histórico de fondo eliminado: %s", isin)
+            try:
+                ruta.unlink()
+                changed = True
+            except Exception as e:
+                log.error("No se pudo borrar el histórico de %s: %s", isin, e)
+        if isin in funds_meta:
             log.info("Eliminando metadata de fondo eliminado: %s", isin)
             funds_meta.pop(isin, None)
             changed = True
+
     meta["funds"] = funds_meta
     return changed
 
 
-def merge_updates(existing: Dict[str, float], *sources) -> Dict[str, float]:
+def _valid_series_point(date_str, price, max_date: date) -> bool:
+    """
+    True si el punto puede entrar en el histórico: fecha ISO que existe y no está
+    en el futuro (+1 día de margen por husos), y precio positivo y razonable.
+    """
+    try:
+        d = datetime.strptime(str(date_str), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return False
+    if d > max_date:
+        return False
+    try:
+        p = float(price)
+    except (TypeError, ValueError):
+        return False
+    return 0 < p < MAX_PRICE
+
+
+def merge_updates(
+    existing: Dict[str, float], *sources, today: Optional[date] = None
+) -> Dict[str, float]:
     """
     Fusiona el histórico existente con los datos de nuevas fuentes.
     El último en la lista tiene máxima prioridad.
     Jerarquía: Generic1 → Generic2 → Ariva → Fundsquare → FT → Yahoo → Cobas
+
+    Los puntos con fecha futura o precio imposible se descartan (no se inventan
+    ni se corrigen): un error de parseo no debe contaminar el histórico.
     """
+    max_date = (today or date.today()) + timedelta(days=MAX_FUTURE_DAYS)
     result = dict(existing)
     for source in sources:
         if not source:
@@ -135,8 +172,12 @@ def merge_updates(existing: Dict[str, float], *sources) -> Dict[str, float]:
                 date_str, price = item
             else:
                 continue
-            if date_str and price is not None:
-                result[date_str] = price
+            if not date_str or price is None:
+                continue
+            if _valid_series_point(date_str, price, max_date):
+                result[date_str] = float(price)
+            else:
+                log.warning("Punto descartado por fecha o precio no válidos: %s=%r", date_str, price)
     return result
 
 
@@ -148,6 +189,77 @@ def max_existing_date(existing: Dict[str, float]):
         return max(datetime.strptime(d, "%Y-%m-%d").date() for d in existing.keys())
     except Exception:
         return None
+
+
+def needs_yahoo_full_refresh(
+    existing: Dict[str, float],
+    fund_meta: Dict,
+    yahoo_url: str,
+    force_full: bool = False,
+) -> bool:
+    """
+    True si hay que pedir a Yahoo su histórico máximo (`range=10y`).
+
+    Yahoo no dice hasta dónde llega: solo se sabe pidiéndolo a fondo una vez. Se
+    hace en la primera pasada del fondo (sin histórico), si cambia su URL o con
+    `FULL_REFRESH=1`. Después, la marca `yahoo_full` de los metadatos indica que
+    esa descarga ya se hizo (Yahoo no dará nada más antiguo) y basta con 6 meses.
+    """
+    if force_full or not existing:
+        return True
+    if not fund_meta.get("yahoo_full"):
+        return True
+    previous_url = fund_meta.get("yahoourl")
+    return bool(previous_url) and previous_url != yahoo_url
+
+
+def yahoo_response_is_deep(
+    yf_prices: List, today: date, min_days: int = YAHOO_FULL_MIN_DAYS
+) -> bool:
+    """
+    True si lo que devolvió Yahoo abarca al menos `min_days`. Evita dar por hecha
+    la descarga profunda cuando la respuesta viene recortada.
+    """
+    if not yf_prices:
+        return False
+    try:
+        oldest = datetime.strptime(yf_prices[0][0], "%Y-%m-%d").date()
+    except (TypeError, ValueError, IndexError):
+        return False
+    return (today - oldest).days >= min_days
+
+
+def _hay_tiempo(deadline: float) -> bool:
+    """True si aún queda presupuesto de tiempo para consultar otra fuente."""
+    return time.monotonic() < deadline
+
+
+def _env_int(name: str, default: int) -> int:
+    """Lee un entero del entorno; si no es válido, usa el valor por defecto."""
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        log.warning("%s no es un número válido; se usa %s", name, default)
+        return default
+
+
+def find_stale_funds(
+    isins: List[str],
+    last_dates: Dict[str, Optional[date]],
+    today: date,
+    stale_days: int,
+) -> List[tuple]:
+    """
+    Fondos sin precios recientes: [(isin, última_fecha_o_None, días_o_None)].
+    Un fondo sin ningún dato también cuenta: es el caso de un scraper roto.
+    """
+    stale = []
+    for isin in isins:
+        ultima = last_dates.get(isin)
+        dias = None if ultima is None else (today - ultima).days
+        if dias is None or dias > stale_days:
+            stale.append((isin, ultima, dias))
+    return stale
 
 
 def main() -> int:
@@ -168,17 +280,16 @@ def main() -> int:
     meta = load_metadata()
     any_changed = False
 
-    allow_mass_delete = os.getenv("ALLOW_MASS_DELETE", "0").strip() == "1"
-    try:
-        if cleanup_removed_funds([f.isin for f in funds], meta, allow_mass_delete):
-            any_changed = True
-    except CleanupAborted as e:
-        log.error("CRÍTICO: %s", e)
-        return 1
+    allow_delete = os.getenv("ALLOW_MASS_DELETE", "0").strip() == "1"
+    if cleanup_removed_funds([f.isin for f in funds], meta, allow_delete):
+        any_changed = True
 
     full_refresh = os.getenv("FULL_REFRESH", "0").strip() == "1"
-    lookback_days = int(os.getenv("LOOKBACK_DAYS", "14"))
+    lookback_days = _env_int("LOOKBACK_DAYS", 14)
+    fund_budget = _env_int("FUND_TIME_BUDGET", DEFAULT_FUND_TIME_BUDGET)
+    stale_days = _env_int("STALE_DAYS", DEFAULT_STALE_DAYS)
     today = date.today()
+    last_dates: Dict[str, Optional[date]] = {}
 
     for fund in funds:
         isin = fund.isin
@@ -209,6 +320,8 @@ def main() -> int:
         existing_path = PRICES_DIR / isin
         existing = read_prices(existing_path)
         last_date = max_existing_date(existing)
+        f_meta = meta.setdefault("funds", {}).setdefault(isin, {})
+        deadline = time.monotonic() + fund_budget
 
         do_full = full_refresh or not existing
         start_date = (
@@ -217,42 +330,39 @@ def main() -> int:
             else None
         )
 
-        # 0. Scraper genérico 1 (mínima prioridad)
-        generic_prices1 = []
-        if gen1_url and gen1_selector:
-            result = scrape_generic_prices(
-                session=session,
-                url=gen1_url,
-                selector=gen1_selector,
-                selector_fecha=gen1_fecha,
-            )
-            generic_prices1 = result if result else []
+        # Fuentes de mayor a menor prioridad: si el presupuesto del fondo se agota
+        # (web colgada), se omiten las que quedan en vez de arrastrar la ejecución.
+        # 1. Cobas AM (máxima prioridad)
+        cobas_prices = (
+            scrape_cobas_prices(session, cobas_url)
+            if cobas_url and _hay_tiempo(deadline)
+            else []
+        )
 
-        # 0b. Scraper genérico 2 (prioridad intermedia entre generic1 y ariva)
-        generic_prices2 = []
-        if gen2_url and gen2_selector:
-            result = scrape_generic_prices(
-                session=session,
-                url=gen2_url,
-                selector=gen2_selector,
-                selector_fecha=gen2_fecha,
-            )
-            generic_prices2 = result if result else []
-
-        # 1. Yahoo Finance — siempre 10 años como red de seguridad
+        # 2. Yahoo Finance — histórico máximo (10 años) la primera vez; después
+        #    6 meses, porque entonces ya se pidió a fondo y Yahoo no da más.
         yf_prices, yf_meta = [], {}
-        if yahoo_url:
+        if yahoo_url and _hay_tiempo(deadline):
+            yf_full = needs_yahoo_full_refresh(existing, f_meta, yahoo_url, full_refresh)
+            log.debug("%s: Yahoo range=%s", isin, "10y" if yf_full else "6mo")
             yf_prices, yf_meta = scrape_yahoo_finance_prices(
                 session,
                 yahoo_url,
                 startdate=None,
                 enddate=today,
-                full_refresh=True,
+                full_refresh=yf_full,
             )
+            if (
+                yf_full
+                and not f_meta.get("yahoo_full")
+                and yahoo_response_is_deep(yf_prices, today)
+            ):
+                f_meta["yahoo_full"] = True
+                log.info("%s: histórico máximo de Yahoo solicitado", isin)
 
-        # 2. Financial Times — incremental o completo
+        # 3. Financial Times — incremental o completo
         ft_prices, ft_meta = [], {}
-        if fund.fturl:
+        if fund.fturl and _hay_tiempo(deadline):
             ft_prices, ft_meta = scrape_ft_prices(
                 session,
                 fund.fturl,
@@ -261,13 +371,17 @@ def main() -> int:
                 fullrefresh=do_full,
             )
 
-        # 3. Fundsquare
-        fs_prices = scrape_fundsquare_prices(session, fund.fundsquareurl)
+        # 4. Fundsquare
+        fs_prices = (
+            scrape_fundsquare_prices(session, fund.fundsquareurl)
+            if _hay_tiempo(deadline)
+            else []
+        )
 
-        # 4. Ariva
+        # 5. Ariva
         ariva_tuples = []
-        if ariva_url:
-            ariva_result = scrape_ariva_prices(ariva_url)
+        if ariva_url and _hay_tiempo(deadline):
+            ariva_result = scrape_ariva_prices(ariva_url, session=session)
             if isinstance(ariva_result, tuple) and len(ariva_result) >= 1:
                 raw_ariva = ariva_result[0]
                 if raw_ariva:
@@ -280,10 +394,36 @@ def main() -> int:
                     else:
                         ariva_tuples = raw_ariva
 
-        # 5. Cobas AM (máxima prioridad)
-        cobas_prices = scrape_cobas_prices(session, cobas_url)
+        # 6. Scraper genérico 2 (prioridad intermedia)
+        generic_prices2 = []
+        if gen2_url and gen2_selector and _hay_tiempo(deadline):
+            result = scrape_generic_prices(
+                session=session,
+                url=gen2_url,
+                selector=gen2_selector,
+                selector_fecha=gen2_fecha,
+            )
+            generic_prices2 = result if result else []
 
-        # Fusión: Generic1 → Generic2 → Ariva → Fundsquare → FT → Yahoo → Cobas
+        # 7. Scraper genérico 1 (mínima prioridad)
+        generic_prices1 = []
+        if gen1_url and gen1_selector and _hay_tiempo(deadline):
+            result = scrape_generic_prices(
+                session=session,
+                url=gen1_url,
+                selector=gen1_selector,
+                selector_fecha=gen1_fecha,
+            )
+            generic_prices1 = result if result else []
+
+        if not _hay_tiempo(deadline):
+            log.warning(
+                "%s: presupuesto de %ds agotado; se han omitido las fuentes que quedaban",
+                isin,
+                fund_budget,
+            )
+
+        # Fusión por prioridad, independiente del orden en que se consultaron.
         merged = merge_updates(
             existing,
             generic_prices1,
@@ -293,16 +433,27 @@ def main() -> int:
             ft_prices,
             yf_prices,
             cobas_prices,
+            today=today,
         )
+        last_dates[isin] = max_existing_date(merged)
 
-        if write_prices_if_changed(existing_path, merged):
-            log.info("Actualizado %s: %s puntos", isin, len(merged))
+        if not merged:
+            log.warning(
+                "%s: ninguna fuente devolvió precios válidos; no se crea el histórico",
+                isin,
+            )
+        elif write_prices_if_changed(existing_path, merged):
+            log.info(
+                "Actualizado %s: %s puntos, último %s",
+                isin,
+                len(merged),
+                last_dates[isin],
+            )
             any_changed = True
         else:
-            log.info("Sin cambios en %s", isin)
+            log.info("Sin cambios en %s (último %s)", isin, last_dates[isin])
 
         # Actualizar metadatos (usar las nuevas claves)
-        f_meta = meta.setdefault("funds", {}).setdefault(isin, {})
         # Limpiar claves antiguas si existen (migración)
         for oldkey in ["genericurl", "genericselector", "genericselectorfecha"]:
             if oldkey in f_meta:
@@ -341,6 +492,26 @@ def main() -> int:
 
     if save_metadata_if_changed(meta):
         any_changed = True
+
+    # Aviso de fondos parados: un scraper roto deja de dar precios sin fallar, así
+    # que la ejecución termina en error y el workflow avisa (los datos ya están
+    # escritos y se commitean igualmente).
+    stale = find_stale_funds([f.isin for f in funds], last_dates, today, stale_days)
+
+    if stale:
+        for isin, ultima, dias in stale:
+            if ultima is None:
+                log.error("%s: sin ningún precio en el histórico", isin)
+            else:
+                log.error("%s: último precio %s (%d días)", isin, ultima, dias)
+        log.error(
+            "CRÍTICO: %d de %d fondos sin precios recientes (más de %d días)",
+            len(stale),
+            len(funds),
+            stale_days,
+        )
+        log.info("Proceso finalizado con avisos. Cambios detectados: %s", any_changed)
+        return 1
 
     log.info("Proceso finalizado. Cambios detectados: %s", any_changed)
     return 0

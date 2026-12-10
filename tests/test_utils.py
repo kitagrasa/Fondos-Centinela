@@ -10,7 +10,6 @@ from src.utils import (
     json_dumps_canonical,
     parse_date,
     parse_float,
-    parse_fundsquare_date_ddmmyyyy,
     setup_logging,
 )
 
@@ -27,6 +26,15 @@ class ParseFloatTests(unittest.TestCase):
 
     def test_simbolos_espacios_y_nbsp(self):
         self.assertAlmostEqual(parse_float(" 176,540000 €\xa0"), 176.54)
+
+    def test_miles_con_punto_sin_decimales(self):
+        self.assertAlmostEqual(parse_float("1.234.567"), 1234567.0)
+
+    def test_miles_con_coma_sin_decimales(self):
+        self.assertAlmostEqual(parse_float("1,234,567"), 1234567.0)
+
+    def test_un_solo_punto_es_decimal(self):
+        self.assertAlmostEqual(parse_float("1.234"), 1.234)
 
     def test_texto_no_numerico_falla(self):
         with self.assertRaises(ValueError):
@@ -46,11 +54,26 @@ class ParseDateTests(unittest.TestCase):
     def test_ocho_digitos(self):
         self.assertEqual(parse_date("05112026"), "2026-11-05")
 
+    def test_compacto_con_dia_20_no_se_lee_como_aaaammdd(self):
+        self.assertEqual(parse_date("20022026"), "2026-02-20")
+
     def test_sin_ceros_a_la_izquierda(self):
         self.assertEqual(parse_date("5-4-2026"), "2026-04-05")
 
-    def test_wrapper_fundsquare(self):
-        self.assertEqual(parse_fundsquare_date_ddmmyyyy("01/02/2026"), "2026-02-01")
+    def test_iso_no_se_interpreta_como_ddmmyyyy(self):
+        self.assertEqual(parse_date("2026-05-13"), "2026-05-13")
+
+    def test_iso_con_barras(self):
+        self.assertEqual(parse_date("2026/05/13"), "2026-05-13")
+
+    def test_compacto_aaaammdd(self):
+        self.assertEqual(parse_date("20260513"), "2026-05-13")
+
+    def test_fecha_inexistente_falla(self):
+        with self.assertRaises(ValueError):
+            parse_date("31/02/2026")
+        with self.assertRaises(ValueError):
+            parse_date("2026-13-05")
 
     def test_formato_desconocido_falla(self):
         with self.assertRaises(ValueError):

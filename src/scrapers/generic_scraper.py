@@ -37,6 +37,8 @@ from urllib.parse import urlparse, urlunparse
 import requests
 from bs4 import BeautifulSoup
 
+from ..utils import parse_float
+
 logger = logging.getLogger(__name__)
 
 # ─────────────────────────── CONFIGURACIÓN DE USER-AGENTS ──────────────────────────
@@ -50,7 +52,8 @@ USER_AGENTS = [
 HEADERS_BASE = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "es-ES,es;q=0.9,en;q=0.7",
-    "Accept-Encoding": "gzip, deflate, br",
+    # Sin Accept-Encoding: requests anuncia solo lo que sabe descomprimir. Anunciar
+    # brotli sin tenerlo instalado devuelve HTML ilegible y el fallo pasa inadvertido.
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
     "Cache-Control": "max-age=0",
@@ -74,41 +77,37 @@ SELECTORES_ALTERNATIVOS = [
 
 # ─────────────────────────── ESTRATEGIAS DE DESCARGA ──────────────────────────
 
-def fetch_static(url: str, extra_headers: dict = None, cookies: dict = None) -> str:
+def fetch_static(url: str, extra_headers: dict = None, cookies: dict = None, session=None) -> str:
     """
-    Estrategia 1: requests estático con rotación de User-Agent y reintentos ante 403.
+    Estrategia 1: petición estática con la sesión compartida (reintentos incluidos).
+
+    Solo rota el User-Agent si la web responde 403: repetir una página que ya cargó
+    bien no arregla nada y multiplica las peticiones (y el riesgo de bloqueo).
+    Un fallo de red no se reintenta aquí: lo resuelve la sesión.
     """
     headers = {**HEADERS_BASE}
     if extra_headers:
         headers.update(extra_headers)
-    
-    # Probar varios User-Agents si el primero falla con 403
-    for ua in USER_AGENTS:
+    parsed = urlparse(url)
+    headers.setdefault("Referer", f"{parsed.scheme}://{parsed.netloc}/")
+
+    cliente = session or requests.Session()
+
+    for ua in USER_AGENTS[:3]:
         headers["User-Agent"] = ua
-        # Añadir Referer realista basado en la URL base
-        parsed = urlparse(url)
-        referer = f"{parsed.scheme}://{parsed.netloc}/"
-        headers["Referer"] = referer
-        
-        session = requests.Session()
-        if cookies:
-            session.cookies.update(cookies)
-        
         try:
-            # Delay aleatorio para evitar detección
-            time.sleep(random.uniform(1.0, 3.0))
-            resp = session.get(url, headers=headers, timeout=20)
-            if resp.status_code == 200:
-                return resp.text
-            elif resp.status_code == 403:
-                logger.debug("static: HTTP 403 con User-Agent %s, probando siguiente...", ua[:50])
-                continue
-            else:
-                resp.raise_for_status()
+            resp = cliente.get(url, headers=headers, cookies=cookies or None, timeout=20)
         except Exception as e:
-            logger.debug("static: error con User-Agent %s: %s", ua[:50], e)
-            continue
-    
+            raise Exception(f"Error de red al descargar {url}: {e}") from e
+
+        if resp.status_code == 200:
+            return resp.text
+        if resp.status_code != 403:
+            resp.raise_for_status()
+
+        logger.debug("static: HTTP 403 con User-Agent %s, probando otro", ua[:40])
+        time.sleep(random.uniform(0.5, 1.5))
+
     raise Exception(f"Todos los User-Agents fallaron para {url}")
 
 
@@ -128,7 +127,9 @@ def fetch_cffi(url: str, extra_headers: dict = None, cookies: dict = None) -> st
     parsed = urlparse(url)
     headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
     
-    resp = cffi_requests.get(url, headers=headers, impersonate="chrome120", timeout=20)
+    resp = cffi_requests.get(
+        url, headers=headers, cookies=cookies, impersonate="chrome120", timeout=20
+    )
     resp.raise_for_status()
     return resp.text
 
@@ -184,35 +185,14 @@ def _extraer_con_regex(html: str, patron: str) -> Optional[str]:
 
 def _normalizar_precio(texto: str) -> Optional[float]:
     """
-    Convierte precio en cualquier formato europeo/anglosajón a float.
-    Ejemplos: '363,20' → 363.20 | '1.234,56' → 1234.56 | '1,234.56' → 1234.56
+    Convierte un precio en texto a float con el conversor común del proyecto
+    (utils.parse_float), para que todas las fuentes lean los números igual.
     """
     if not texto:
         return None
-    texto = texto.strip()
-    texto = re.sub(r"[€$£%\s]", "", texto)
-    texto = re.sub(r"[^\d.,\-]", "", texto)
-    if not texto:
-        return None
-
-    # Formato europeo: 1.234,56
-    if re.search(r"\d{1,3}(\.\d{3})+(,\d+)?$", texto):
-        texto = texto.replace(".", "").replace(",", ".")
-    # Formato anglosajón: 1,234.56
-    elif re.search(r"\d{1,3}(,\d{3})+(\.\d+)?$", texto):
-        texto = texto.replace(",", "")
-    # Coma simple como decimal: 363,20
-    else:
-        texto = texto.replace(",", ".")
-
-    # Eliminar puntos redundantes
-    partes = texto.split(".")
-    if len(partes) > 2:
-        texto = "".join(partes[:-1]) + "." + partes[-1]
-
     try:
-        return float(texto)
-    except ValueError:
+        return parse_float(texto)
+    except (TypeError, ValueError):
         return None
 
 
@@ -541,10 +521,8 @@ def _diagnosticar_fallo_selector(html: str, url: str, selector: str, soup: Beaut
             if precio is not None:
                 logger.warning("SUGERENCIA: selector alternativo '%s' produce precio válido: %.4f. Considera actualizar el CSV.", sel_alt, precio)
                 break
-    
-    # Detectar si hay JSON embebido
-    if extraer_json_embebido(html, url):
-        logger.info("DIAGNÓSTICO: se encontraron datos JSON embebidos que contienen precio/fecha.")
+
+    # El JSON embebido ya lo prueba el llamador justo después: aquí no se repite.
 
 
 # ─────────────────────────── FUNCIÓN PRINCIPAL ────────────────────────────────
@@ -560,7 +538,7 @@ def scrape_generic_prices(
     cookies: dict = None,
     wait_selector: str = None,
     forzar_playwright: bool = False,
-    max_reintentos: int = 2,
+    max_reintentos: int = 1,
 ) -> List[Tuple[str, float]]:
     """
     Obtiene precio y fecha de cualquier web financiera.
@@ -593,8 +571,15 @@ def scrape_generic_prices(
     estrategias = []
     if not forzar_playwright:
         estrategias += [
-            ("static",    lambda u, kw: fetch_static(u, **kw)),
-            ("cffi",      lambda u, kw: fetch_cffi(u, **kw)),
+            ("static", lambda u, kw: fetch_static(u, **kw)),
+            (
+                "cffi",
+                lambda u, kw: fetch_cffi(
+                    u,
+                    extra_headers=kw["extra_headers"],
+                    cookies=kw["cookies"],
+                ),
+            ),
         ]
     try:
         # Verificar si playwright está disponible
@@ -611,7 +596,7 @@ def scrape_generic_prices(
         for intento in range(1, max_reintentos + 1):
             try:
                 logger.info("Scraper '%s' intento %d → %s", nombre, intento, url)
-                kw = {"extra_headers": extra_headers, "cookies": cookies}
+                kw = {"extra_headers": extra_headers, "cookies": cookies, "session": session}
                 html = fetch_fn(url, kw)
                 soup = BeautifulSoup(html, "html.parser")
                 

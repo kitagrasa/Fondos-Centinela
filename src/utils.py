@@ -4,12 +4,14 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime
 from typing import Any
 
 # Expresión regular simplificada y robusta para la fecha de Financial Times
 RE_FT_LONG_DATE = re.compile(r"([a-zA-Z]+,\s+[a-zA-Z]+\s+\d{1,2},\s+\d{4})")
+
+# Fecha ISO con guiones: YYYY-MM-DD (admite un dígito en mes y día).
+RE_ISO_DATE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
 
 # Librerías HTTP que registran la URL completa (ruta y query) a nivel DEBUG.
 # En un repo público eso expondría el enlace del CSV, así que nunca bajamos de WARNING.
@@ -26,63 +28,78 @@ def setup_logging() -> None:
     for name in QUIET_HTTP_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
 
-def utcnow_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-def madridnow_str() -> str:
-    return datetime.now(ZoneInfo("Europe/Madrid")).strftime("%Y-%m-%d %H:%M:%S %Z")
-
 def parse_float(text: str) -> float:
+    """
+    Convierte un número en texto al formato del proyecto (punto decimal).
+
+    Reglas, pensadas para las webs de fondos:
+    - Con coma y punto, el último separador es el decimal: "1.234,56" y "35,450.82".
+    - Con dos o más grupos de tres cifras, los separadores son de miles:
+      "1.234.567" y "1,234,567".
+    - Con un solo separador se toma como decimal: "363,20" y "1.234".
+    """
     s = str(text).strip().replace("\xa0", "").replace(" ", "")
-    # Quitamos letras de monedas o cualquier caracter extraño, dejamos solo dígitos, coma, punto y negativo
     s = re.sub(r"[^\d\.\,\-]", "", s)
-    if not s:
+    if not re.search(r"\d", s):
         raise ValueError(f"No se pudo parsear número de {text!r}")
-        
-    # Detectar el formato exacto y limpiarlo a formato interno estándar (float)
+
     if "," in s and "." in s:
         if s.rfind(",") > s.rfind("."):
-            # Formato europeo: 35.450,82 -> 35450.82
+            # Formato europeo: 1.234,56 → 1234.56
             s = s.replace(".", "").replace(",", ".")
         else:
-            # Formato inglés FT: 35,450.82 -> 35450.82
+            # Formato inglés: 35,450.82 → 35450.82
             s = s.replace(",", "")
+    elif re.fullmatch(r"-?\d{1,3}(\.\d{3}){2,}", s):
+        # Miles con punto y sin decimales: 1.234.567 → 1234567
+        s = s.replace(".", "")
+    elif re.fullmatch(r"-?\d{1,3}(,\d{3}){2,}", s):
+        # Miles con coma y sin decimales: 1,234,567 → 1234567
+        s = s.replace(",", "")
     elif "," in s:
-        # Formato europeo simple: 35450,82 -> 35450.82
+        # Coma decimal simple: 363,20 → 363.20
         s = s.replace(",", ".")
-        
+
     return float(s)
+
+def _iso_date(year, month, day) -> str:
+    """Construye YYYY-MM-DD validando que la fecha exista (rechaza 31/02, mes 26…)."""
+    return datetime(int(year), int(month), int(day)).date().isoformat()
 
 def parse_date(date_str: str) -> str:
     """
-    Parsea una fecha en formato DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, o DDMMYYYY.
-    Devuelve YYYY-MM-DD.
+    Parsea ISO (YYYY-MM-DD), DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, DDMMYYYY o
+    YYYYMMDD. Valida que la fecha exista. Devuelve YYYY-MM-DD.
     """
-    # Eliminar separadores no numéricos
-    cleaned = re.sub(r"[^\d]", "", date_str)
-    if len(cleaned) == 8:
-        # Formato DDMMYYYY
-        day = cleaned[0:2]
-        month = cleaned[2:4]
-        year = cleaned[4:8]
-        return f"{year}-{month}-{day}"
-    else:
-        # Intentar con separadores
-        separators = re.findall(r"(\D)", date_str)
-        if separators:
-            sep = separators[0]
-            parts = date_str.split(sep)
-            if len(parts) == 3:
-                day, month, year = parts
-                if len(year) == 2:
-                    year = f"20{year}"
-                return f"{year}-{month.zfill(2)}-{day.zfill(2)}"
-        raise ValueError(f"Formato de fecha no reconocido: {date_str}")
+    s = str(date_str).strip()
 
-# Esta función se mantiene por compatibilidad con otros módulos
-def parse_fundsquare_date_ddmmyyyy(text: str) -> str:
-    """Wrapper de parse_date para mantener compatibilidad con otros módulos."""
-    return parse_date(text)
+    m = RE_ISO_DATE.match(s)
+    if m:
+        return _iso_date(m.group(1), m.group(2), m.group(3))
+
+    cleaned = re.sub(r"[^\d]", "", s)
+    if len(cleaned) == 8 and cleaned == s:
+        # Formato compacto sin separadores: primero YYYYMMDD; si no es una fecha
+        # válida (p. ej. "20022026"), se interpreta como DDMMYYYY.
+        try:
+            return _iso_date(cleaned[:4], cleaned[4:6], cleaned[6:8])
+        except ValueError:
+            return _iso_date(cleaned[4:8], cleaned[2:4], cleaned[0:2])
+
+    separators = re.findall(r"(\D)", s)
+    if separators:
+        sep = separators[0]
+        parts = [p.strip() for p in s.split(sep)]
+        if len(parts) == 3:
+            a, b, c = parts
+            if len(a) == 4 and len(c) <= 2:
+                # YYYY-MM-DD con otro separador
+                return _iso_date(a, b, c)
+            if len(c) == 2:
+                c = f"20{c}"
+            return _iso_date(c, b, a)
+
+    raise ValueError(f"Formato de fecha no reconocido: {date_str}")
 
 def parse_ft_date(datecell_text: str) -> str:
     m = RE_FT_LONG_DATE.search(datecell_text)

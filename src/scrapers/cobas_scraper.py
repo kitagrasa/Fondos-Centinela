@@ -8,6 +8,8 @@ from typing import List, Tuple, Optional
 
 from bs4 import BeautifulSoup
 
+from ..utils import parse_float
+
 log = logging.getLogger(__name__)
 
 # Cookie de consentimiento de Cookiebot que garantiza que la web devuelva
@@ -39,10 +41,8 @@ def _extract_from_page(html: str) -> Optional[Tuple[str, float]]:
             return None
 
         raw_price = price_elem.get_text(strip=True)   # "176,540000 €"
-        # Quitar cualquier cosa que no sea dígito, coma, punto
-        price_str = re.sub(r"[^\d,]", "", raw_price).replace(",", ".")
         try:
-            nav = float(price_str)
+            nav = parse_float(raw_price)
         except ValueError:
             log.warning("Cobas: no se pudo convertir precio: %s", raw_price)
             return None

@@ -7,11 +7,14 @@ from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
 
+from ..utils import parse_float
+
 log = logging.getLogger(__name__)
 
-def scrape_ariva_prices(url: str, **kwargs) -> tuple[list[dict], dict | None]:
+def scrape_ariva_prices(url: str, session=None, **kwargs) -> tuple[list[dict], dict | None]:
     """
     Obtiene el historial completo de precios desde una página de Ariva.
+    Usa la sesión compartida (reintentos y cabeceras comunes) si se le pasa.
     Retorna: (lista_precios, metadatos)
     """
     if not url or not isinstance(url, str) or not url.startswith("http"):
@@ -23,9 +26,10 @@ def scrape_ariva_prices(url: str, **kwargs) -> tuple[list[dict], dict | None]:
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
 
+    cliente = session or requests.Session()
     try:
         # Timeout de 15s, óptimo y robusto para evitar bloqueos en GitHub Actions
-        resp = requests.get(url, headers=headers, timeout=15)
+        resp = cliente.get(url, headers=headers, timeout=15)
         resp.raise_for_status()
     except Exception as e:
         log.error("Ariva: Error HTTP al acceder a %s: %s", url, e)
@@ -59,16 +63,21 @@ def scrape_ariva_prices(url: str, **kwargs) -> tuple[list[dict], dict | None]:
         else:
             raw_price = cells[1].get_text(strip=True)
 
-        # 1. Parseo estricto de fecha: formato DD.MM.YY (ej: 20.02.26) -> YYYY-MM-DD
-        try:
-            parsed_date = datetime.strptime(raw_date, "%d.%m.%y").strftime("%Y-%m-%d")
-        except ValueError:
+        # 1. Parseo de fecha: admite DD.MM.YY y DD.MM.YYYY (20.02.26 / 20.02.2026)
+        parsed_dt = None
+        for formato in ("%d.%m.%Y", "%d.%m.%y"):
+            try:
+                parsed_dt = datetime.strptime(raw_date, formato)
+                break
+            except ValueError:
+                continue
+        if parsed_dt is None:
             continue
+        parsed_date = parsed_dt.strftime("%Y-%m-%d")
 
-        # 2. Limpieza robusta del precio: elimina divisas, espacios, y pasa coma a punto
-        cleaned_price = re.sub(r"[^\d,]", "", raw_price).replace(",", ".")
+        # 2. Limpieza del precio con el conversor común de números
         try:
-            parsed_price = float(cleaned_price)
+            parsed_price = parse_float(raw_price)
         except ValueError:
             continue
 

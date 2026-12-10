@@ -22,10 +22,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
       - run: pip install -r requirements.txt
       - name: Ejecutar tests
         run: python -m unittest discover -s tests -v
       - name: Ejecutar actualizador
+        id: update
+        # Un aviso de fondo parado no debe impedir que se commiteen los precios
+        # buenos: se sigue, se commitea y el fallo se marca en el último paso.
+        continue-on-error: true
         env:
           FUNDS_CSV_URL: ${{ secrets.FUNDS_CSV_URL }}
         run: python -m src.app
@@ -44,3 +49,8 @@ jobs:
             git commit -m "Actualización automática de precios"
             git push
           fi
+      - name: Comprobar avisos del actualizador
+        if: steps.update.outcome == 'failure'
+        run: |
+          echo "::error::El actualizador terminó con avisos (fondos sin precios recientes o fallo del CSV). Revisa el log del paso anterior."
+          exit 1
